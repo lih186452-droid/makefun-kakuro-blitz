@@ -75,6 +75,10 @@ FILTER_CACHES = [dict() for _ in range(len(KEY_ID))]
 CLUES = {b"#0,0": (0, 0)}
 
 
+class Restart(Exception):
+    """The current search attempt exhausted its node budget."""
+
+
 def filter_run(cells, key, key_id, dom):
     """Exact whole-run filtering.
 
@@ -109,7 +113,8 @@ def filter_run(cells, key, key_id, dom):
         return result
     forward = [1]
     reachable = 1
-    for domain in domains:
+    # The backward pass only reads prefixes before each cell.
+    for domain in domains[:-1]:
         nxt = 0
         for shift, not_pat in _TRANS[domain]:
             nxt |= (reachable & not_pat) << shift
@@ -125,9 +130,12 @@ def filter_run(cells, key, key_id, dom):
         allowed = 0
         prev = 0
         for shift, not_pat in _TRANS[domains[i]]:
-            if (before & not_pat) << shift & backward:
+            # Undo the digit once. Only reachable predecessors can
+            # support this digit or any earlier cell in the run.
+            supported = (backward >> shift) & not_pat & before
+            if supported:
                 allowed |= shift
-            prev |= (backward >> shift) & not_pat
+                prev |= supported
         if not allowed:
             cache[domains] = None
             return None
@@ -229,16 +237,14 @@ def solve_grid(grid):
                             stack.append(other)
         return True
 
-    class Restart(Exception):
-        pass
-
     def search(dom, budget, rng):
         # MRV branching; a node budget with randomised restarts keeps
         # loose grids (many fillings, heavy-tailed search) from
         # wandering down one unlucky digit order for minutes.
-        budget[0] -= 1
-        if budget[0] < 0:
-            raise Restart
+        if budget is not None:
+            budget[0] -= 1
+            if budget[0] < 0:
+                raise Restart
         best = -1
         best_size = 10
         best_deg = -1
@@ -280,15 +286,17 @@ def solve_grid(grid):
     dom = dom0[:]
     if not propagate(dom, range(len(runs))):
         raise ValueError("unsatisfiable grid")
-    solved = None
     rng = [0xC0FFEE + n]
     for attempt, limit in enumerate(
-            (1000, 1000, 4000, 16000, 64000, 256000, 1 << 30)):
+            (1000, 1000, 4000, 16000, 64000, 256000)):
         try:
             solved = search(dom, [limit], None if attempt == 0 else rng)
             break
         except Restart:
             continue
+    else:
+        # A budget timeout does not prove that the grid is impossible.
+        solved = search(dom, None, rng)
     if solved is None:
         raise ValueError("unsatisfiable grid")
     out = [[None] * cols for _ in range(rows)]
@@ -313,8 +321,15 @@ def _fast_grids(data):
     body = body[:-5]
     grids = []
     for case in body.split(b']]}, {"grid": [['):
-        grid = [row.replace(b'"', b"").split(b", ")
-                for row in case.split(b"], [")]
+        grid = []
+        for row in case.split(b"], ["):
+            # A different separator or escaped cell needs the JSON parser.
+            if row[:1] != b'"' or row[-1:] != b'"' or b'\\' in row:
+                raise ValueError("layout")
+            cells = row[1:-1].split(b'", "')
+            if row.count(b'"') != 2 * len(cells):
+                raise ValueError("layout")
+            grid.append(cells)
         width = len(grid[0])
         for row in grid:
             if len(row) != width:
@@ -354,13 +369,12 @@ def main():
         data = fh.read()
     try:
         grids = _fast_grids(data)
-        solutions = [solve_grid(grid) for grid in grids]
-    except Exception:
+    except ValueError:
         import json
         cases = json.loads(data)["cases"]
         grids = [[[cell.encode() for cell in row] for row in case["grid"]]
                  for case in cases]
-        solutions = [solve_grid(grid) for grid in grids]
+    solutions = [solve_grid(grid) for grid in grids]
     with open(out_path, "w", encoding="utf-8") as fh:
         fh.write(_dump(solutions))
 
