@@ -1,31 +1,21 @@
-# Kakuro entry using exact run filtering and constrained search.
-"""Kakuro Blitz: exact solver.
+"""Kakuro Blitz exact solver.
 
-Method: generalised arc consistency on every run, computed by a
-subset DP over digit masks that is bit-parallel in Python integers,
-plus MRV branching.  A set of digit masks is a 512-bit integer whose
-bit m says mask m is reachable; assigning digit d to the next cell
-maps each reachable mask m without d to m | (1 << (d - 1)), which in
-this representation is a left shift by 1 << (d - 1) after clearing
-masks that already contain d.  Forward reachable sets and backward
-extendable sets together give, for each cell of a run, exactly the
-digits that occur in some complete filling of that run, so a digit
-survives only where a whole-run filling puts it.  Filtering results are cached across the batch, one dict per run
-type.  (Iteration 2026-12-26, 1200 variants: caching the DP steps
-themselves was a net loss -- hashing 512-bit reachable sets cost
-more than recomputing the shifts -- while FIFO propagation order
-and descending digit order cut search substantially; see
-BENCH-ITER.md in the batch directory.)  Round 4 (2026-12-27):
-length-2 runs use a closed form via reflected domain bitsets, the
-DP drops redundant per-level masks and merges its backward pass,
-precomputation is formula/lowbit based, and input parsing avoids
-the json import on the generator's exact layout (json fallback on
-any deviation); see bench-iter-round4.md.
+Every run projects its valid fillings back onto the cells. Two cells
+use reflected digit masks. For three to five cells, each bit of an
+integer denotes one complete filling. Longer runs can often use the
+same tables after fixing singletons. Otherwise they use a subset DP
+with one bit per mask of digits used.
+
+A FIFO queue restores arc consistency after each choice. Repeated
+choices can replay propagation when all the inputs it read match.
+Search keeps the MRV, degree, digit and restart order of stack7.
 """
 
 import gc
 import os
 import sys
+from itertools import permutations
+from operator import itemgetter
 
 gc.disable()
 
@@ -64,59 +54,153 @@ for _dom in range(1, 512):
     _lsb = _dom & -_dom
     _TRANS[_dom] = ((_lsb, _NOT_PAT[_lsb.bit_length() - 1]),) + _TRANS[_dom ^ _lsb]
 # _REV9[domain] = domain with digit bits reflected (digit d -> 10-d);
-# used for the length-2 closed form in filter_run.
+# used for the length-2 closed form in short_run.
 _REV9 = [0] * 512
 for _dom in range(1, 512):
     _lsb = _dom & -_dom
     _REV9[_dom] = _REV9[_dom ^ _lsb] | (1 << (9 - _lsb.bit_length()))
 
 KEY_ID = {key: i for i, key in enumerate(sorted(COMBOS))}
+_SINGLE_BITS = [sum(1 << (1 << d) for d in range(9) if dom >> d & 1)
+                for dom in range(512)]
+_CANDS = [tuple(1 << i for i in range(8, -1, -1) if dom >> i & 1)
+          for dom in range(512)]
 FILTER_CACHES = [dict() for _ in range(len(KEY_ID))]
+_COMBO_BY_ID = [COMBO_BITS[key] for key in sorted(COMBOS)]
+_TABLES = [None] * len(KEY_ID)
+
+
+def make_table(length, key):
+    """Index the permutations of each valid combination for this clue.
+
+    by_pos[i][mask] contains exactly the fillings whose i-th digit
+    belongs to mask. The intersection over positions determines the
+    result uniquely, even for different input domains.
+    """
+    by_pos = [[0] * 512 for _ in range(length)]
+    fillings = []
+    for combo in COMBOS[key]:
+        for perm in permutations(_CANDS[combo]):
+            bit = 1 << len(fillings)
+            fillings.append(perm)
+            for i, d in enumerate(perm):
+                by_pos[i][d] |= bit
+    for col in by_pos:
+        for m in range(1, 512):
+            low = m & -m
+            col[m] = col[m ^ low] | col[low]
+    return by_pos, fillings, {0: None}
+
+
 CLUES = {b"#0,0": (0, 0)}
 
 
-class Restart(Exception):
-    """The current search attempt exhausted its node budget."""
-
-
-def filter_run(cells, key, key_id, dom):
-    """Exact whole-run filtering.
-
-    Returns the tuple of new domains for `cells`, or None if the run
-    has no filling consistent with `dom`.  Length-2 runs use a closed
-    form (partner digit is forced by the clue, via reflected domain
-    bitsets); longer runs use the bit-parallel subset DP.  The DP
-    needs no per-level extendable-set masks: backward sets are subsets
-    of a combo by construction, and a forward mask that is not a
-    subset of any combo can never transition into a backward mask.
-    """
-    domains = tuple(map(dom.__getitem__, cells))
-    cache = FILTER_CACHES[key_id]
-    cached = cache.get(domains, False)
-    if cached is not False:
-        return cached
+def short_run(domains, key, key_id, _rev9=_REV9):
     length = key[0]
     if length == 2:
         shift = key[1] - 10
         if shift >= 0:
-            a = domains[0] & (_REV9[domains[1]] << shift)
-            b = domains[1] & (_REV9[domains[0]] << shift)
+            a = domains[0] & (_rev9[domains[1]] << shift)
+            b = domains[1] & (_rev9[domains[0]] << shift)
         else:
-            a = domains[0] & (_REV9[domains[1]] >> -shift)
-            b = domains[1] & (_REV9[domains[0]] >> -shift)
+            a = domains[0] & (_rev9[domains[1]] >> -shift)
+            b = domains[1] & (_rev9[domains[0]] >> -shift)
         if not key[1] & 1:
             mid = 1 << (key[1] // 2 - 1)
             a &= ~mid
             b &= ~mid
-        result = (a, b) if a and b else None
+        return (a, b) if a and b else None
+
+    table = _TABLES[key_id]
+    if table is None:
+        table = _TABLES[key_id] = make_table(length, key)
+    by_pos, fillings, projections = table
+    live = by_pos[0][domains[0]]
+    for i in range(1, length):
+        live &= by_pos[i][domains[i]]
+    result = projections.get(live, False)
+    if result is False:
+        # The projection cache starts with 0 mapped to None.
+        if not live & (live - 1):
+            result = fillings[live.bit_length() - 1]
+        else:
+            result = [0] * length
+            for i, domain in enumerate(domains):
+                col = by_pos[i]
+                allowed = 0
+                for bit in _CANDS[domain]:
+                    if col[bit] & live:
+                        allowed |= bit
+                result[i] = allowed
+            result = tuple(result)
+        projections[live] = result
+    return result
+
+
+def filter_run(get_domains, key, key_id, dom, _caches=FILTER_CACHES,
+               _trans=_TRANS, _combo_bits=_COMBO_BY_ID):
+    """Return all supported domains for the run, or None on contradiction."""
+    domains = get_domains(dom)
+    cache = _caches[key_id]
+    cached = cache.get(domains, False)
+    if cached is not False:
+        return cached
+    if key[0] <= 5:
+        result = short_run(domains, key, key_id)
         cache[domains] = result
         return result
-    forward = [1]
-    reachable = 1
-    # The backward pass only reads prefixes before each cell.
-    for domain in domains[:-1]:
+
+    # Every solution contains the fixed digits exactly once. Remove
+    # their sum from the clue and forbid these digits in the free cells.
+    fixed = 0
+    free = []
+    for i, d in enumerate(domains):
+        if d & (d - 1):
+            free.append(i)
+        elif not d or fixed & d:
+            cache[domains] = None
+            return None
+        else:
+            fixed |= d
+    if len(free) <= 5:
+        total = key[1] - _DIGSUM[fixed]
+        if not free:
+            result = domains if not total else None
+        elif len(free) == 1:
+            result = None
+            if 1 <= total <= 9:
+                bit = 1 << (total - 1)
+                i = free[0]
+                if domains[i] & bit & ~fixed:
+                    answer = list(domains)
+                    answer[i] = bit
+                    result = tuple(answer)
+        else:
+            small_key = (len(free), total)
+            small_id = KEY_ID.get(small_key)
+            result = None
+            if small_id is not None:
+                subdomains = [domains[i] & ~fixed for i in free]
+                small = short_run(subdomains, small_key, small_id)
+                if small is not None:
+                    answer = list(domains)
+                    for i, d in zip(free, small):
+                        answer[i] = d
+                    result = tuple(answer)
+        cache[domains] = result
+        return result
+
+    # In forward[i], bit m represents a prefix using digit set m.
+    # Shifting by one digit's mask adds it after excluding duplicates.
+    length = key[0]
+    reachable = _SINGLE_BITS[domains[0]]
+    if not reachable:
+        cache[domains] = None
+        return None
+    forward = [1, reachable]
+    for domain in domains[1:]:
         nxt = 0
-        for shift, not_pat in _TRANS[domain]:
+        for shift, not_pat in _trans[domain]:
             nxt |= (reachable & not_pat) << shift
         reachable = nxt
         if not reachable:
@@ -124,18 +208,19 @@ def filter_run(cells, key, key_id, dom):
             return None
         forward.append(reachable)
     result = [0] * length
-    backward = COMBO_BITS[key]
+    # Reverse the shift once per digit. A predecessor that intersects
+    # the reachable prefixes witnesses a filling and can also be used
+    # to compute the preceding backward layer.
+    backward = _combo_bits[key_id]
     for i in range(length - 1, -1, -1):
         before = forward[i]
         allowed = 0
         prev = 0
-        for shift, not_pat in _TRANS[domains[i]]:
-            # Undo the digit once. Only reachable predecessors can
-            # support this digit or any earlier cell in the run.
-            supported = (backward >> shift) & not_pat & before
-            if supported:
+        for shift, not_pat in _trans[domains[i]]:
+            pred = (backward >> shift) & not_pat
+            if before & pred:
                 allowed |= shift
-                prev |= supported
+                prev |= pred
         if not allowed:
             cache[domains] = None
             return None
@@ -144,6 +229,10 @@ def filter_run(cells, key, key_id, dom):
     result = tuple(result)
     cache[domains] = result
     return result
+
+
+class Restart(Exception):
+    pass
 
 
 def _parse_clue(cell):
@@ -160,13 +249,14 @@ def solve_grid(grid):
     cols = len(grid[0]) if rows else 0
     index = [[-1] * cols for _ in range(rows)]
     cells_rc = []
+    append_rc = cells_rc.append
     for r in range(rows):
         row = grid[r]
         index_row = index[r]
         for c in range(cols):
             if row[c] == b"?":
                 index_row[c] = len(cells_rc)
-                cells_rc.append((r, c))
+                append_rc((r, c))
     runs = []
     cell_runs = [[] for _ in cells_rc]
     for r in range(rows):
@@ -210,41 +300,91 @@ def solve_grid(grid):
             dom0[ci] &= union
     degree = [len(cell_runs[i]) for i in range(n)]
 
-    def propagate(dom, queue):
-        in_queue = [False] * len(runs)
-        stack = []
-        for rid in queue:
-            if not in_queue[rid]:
-                in_queue[rid] = True
-                stack.append(rid)
-        head = 0
-        while head < len(stack):
-            rid = stack[head]
-            head += 1
+    getters = [itemgetter(*cells) for cells, _, _ in runs]
+
+    def propagate(dom, queue, seen=None, _runs=runs, _cell_runs=cell_runs,
+                  _filter=filter_run):
+        in_queue = [False] * len(_runs)
+        # Both the initial run list and a cell's run list have unique
+        # IDs. New work is appended directly to the list being scanned.
+        pending = list(queue)
+        for rid in pending:
+            in_queue[rid] = True
+        for rid in pending:
             in_queue[rid] = False
-            cells, key, key_id = runs[rid]
-            new_domains = filter_run(cells, key, key_id, dom)
+            cells, key, key_id = _runs[rid]
+            if seen is not None:
+                seen.update(cells)
+            new_domains = _filter(getters[rid], key, key_id, dom)
             if new_domains is None:
                 return False
-            for ci, nd in zip(cells, new_domains):
+            for _j in range(len(cells)):
+                ci = cells[_j]
+                nd = new_domains[_j]
                 if nd != dom[ci]:
                     if nd == 0:
                         return False
                     dom[ci] = nd
-                    for other in cell_runs[ci]:
+                    for other in _cell_runs[ci]:
                         if other != rid and not in_queue[other]:
                             in_queue[other] = True
-                            stack.append(other)
+                            pending.append(other)
         return True
+
+    # One cache per grid. For a fixed (cell, digit), a propagation
+    # inspects only the cells of the runs it processes. Identical parent
+    # domains there give the same queue, reads, and writes by induction,
+    # including the first contradiction. All other cells stay untouched.
+    # Cache only the changes, so unrelated decisions survive a replay.
+    memo = {}
+    visits = 0
+
+    def branch(dom, best, bit):
+        nonlocal visits
+        visits += 1
+        child = dom[:]
+        child[best] = bit
+        # Avoid collecting dependencies on easy grids.
+        if visits <= 64:
+            return child if propagate(child, cell_runs[best]) else None
+        # Periodically retire old states on grids with deep searches.
+        if visits & 4095 == 0:
+            memo.clear()
+        k = (best, bit)
+        entries = memo.get(k)
+        if entries is None:
+            entries = memo[k] = {}
+        else:
+            for get, saved in entries.values():
+                updates = saved.get(get(dom), False)
+                if updates is not False:
+                    if updates is None:
+                        return None
+                    for ci, nd in updates:
+                        child[ci] = nd
+                    return child
+        seen = set()
+        ok = propagate(child, cell_runs[best], seen)
+        if seen:
+            deps = frozenset(seen)
+            pair = entries.get(deps)
+            if pair is None:
+                get, saved = entries[deps] = itemgetter(*deps), {}
+            else:
+                get, saved = pair
+            updates = None
+            if ok:
+                updates = [(ci, child[ci]) for ci in seen if child[ci] != dom[ci]]
+            saved[get(dom)] = updates
+        return child if ok else None
 
     def search(dom, budget, rng):
         # MRV branching; a node budget with randomised restarts keeps
         # loose grids (many fillings, heavy-tailed search) from
         # wandering down one unlucky digit order for minutes.
-        if budget is not None:
-            budget[0] -= 1
-            if budget[0] < 0:
-                raise Restart
+        budget[0] -= 1
+        if budget[0] < 0:
+            raise Restart
         best = -1
         best_size = 10
         best_deg = -1
@@ -258,14 +398,9 @@ def solve_grid(grid):
                     break
         if best == -1:
             return dom
-        candidates = []
-        mask = dom[best]
-        while mask:
-            bit = mask & -mask
-            mask ^= bit
-            candidates.append(bit)
-        candidates.reverse()  # descending digit order (see docstring)
+        candidates = _CANDS[dom[best]]  # descending digit order
         if rng is not None:
+            candidates = list(candidates)
             # Fisher-Yates with a small LCG (deterministic restarts
             # without importing random).
             state = rng[0]
@@ -275,28 +410,28 @@ def solve_grid(grid):
                 candidates[i], candidates[j] = candidates[j], candidates[i]
             rng[0] = state
         for bit in candidates:
-            child = dom[:]
-            child[best] = bit
-            if propagate(child, cell_runs[best]):
+            child = branch(dom, best, bit)
+            if child is not None:
                 result = search(child, budget, rng)
                 if result is not None:
                     return result
         return None
 
     dom = dom0[:]
-    if not propagate(dom, range(len(runs))):
+    if not propagate(dom, sorted(range(len(runs)), key=lambda rid: len(runs[rid][0]))):
         raise ValueError("unsatisfiable grid")
+    solved = None
     rng = [0xC0FFEE + n]
     for attempt, limit in enumerate(
-            (1000, 1000, 4000, 16000, 64000, 256000)):
+            (1000, 1000, 4000, 16000, 64000, 256000, 1 << 30)):
         try:
             solved = search(dom, [limit], None if attempt == 0 else rng)
             break
         except Restart:
             continue
-    else:
-        # A budget timeout does not prove that the grid is impossible.
-        solved = search(dom, None, rng)
+    # Break the recursive closure cycle so this grid's cache can be
+    # released immediately with cyclic GC disabled.
+    del search
     if solved is None:
         raise ValueError("unsatisfiable grid")
     out = [[None] * cols for _ in range(rows)]
@@ -321,22 +456,17 @@ def _fast_grids(data):
     body = body[:-5]
     grids = []
     for case in body.split(b']]}, {"grid": [['):
-        grid = []
-        for row in case.split(b"], ["):
-            # A different separator or escaped cell needs the JSON parser.
-            if row[:1] != b'"' or row[-1:] != b'"' or b'\\' in row:
-                raise ValueError("layout")
-            cells = row[1:-1].split(b'", "')
-            if row.count(b'"') != 2 * len(cells):
-                raise ValueError("layout")
-            grid.append(cells)
+        grid = [row.replace(b'"', b"").split(b", ")
+                for row in case.split(b"], [")]
         width = len(grid[0])
+        tokens = set()
         for row in grid:
             if len(row) != width:
                 raise ValueError("layout")
-            for cell in row:
-                if cell != b"?" and not (cell[:1] == b"#" and b"," in cell):
-                    raise ValueError("layout")
+            tokens.update(row)
+        for cell in tokens:
+            if cell != b"?" and not (cell[:1] == b"#" and b"," in cell):
+                raise ValueError("layout")
         grids.append(grid)
     return grids
 
@@ -369,12 +499,13 @@ def main():
         data = fh.read()
     try:
         grids = _fast_grids(data)
-    except ValueError:
+        solutions = [solve_grid(grid) for grid in grids]
+    except Exception:
         import json
         cases = json.loads(data)["cases"]
         grids = [[[cell.encode() for cell in row] for row in case["grid"]]
                  for case in cases]
-    solutions = [solve_grid(grid) for grid in grids]
+        solutions = [solve_grid(grid) for grid in grids]
     with open(out_path, "w", encoding="utf-8") as fh:
         fh.write(_dump(solutions))
 
