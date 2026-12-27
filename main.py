@@ -68,28 +68,52 @@ _CANDS = [tuple(1 << i for i in range(8, -1, -1) if dom >> i & 1)
 FILTER_CACHES = [dict() for _ in range(len(KEY_ID))]
 _COMBO_BY_ID = [COMBO_BITS[key] for key in sorted(COMBOS)]
 _TABLES = [None] * len(KEY_ID)
+_PERM_MASKS = {}
+
+
+def _permutation_masks(length):
+    """Bit positions for each (cell, digit index) in one permutation block."""
+    masks = [[0] * length for _ in range(length)]
+    for k, perm in enumerate(permutations(range(length))):
+        bit = 1 << k
+        for i, index in enumerate(perm):
+            masks[i][index] |= bit
+    _PERM_MASKS[length] = masks
+    return masks
+
+
+def _subset_unions(col, digits):
+    """Union of the filling masks for each subset of these digits."""
+    unions = [0]
+    for d in digits:
+        bits = col[d]
+        unions += [m | bits for m in unions]
+    return unions
 
 
 def make_table(length, key):
     """Index the permutations of each valid combination for this clue.
 
-    by_pos[i][mask] contains exactly the fillings whose i-th digit
-    belongs to mask. The intersection over positions determines the
-    result uniquely, even for different input domains.
+    by_pos[i][d] contains the fillings with single digit bit d at i.
+    Split the 9-bit domain into 4 and 5 bits to build only 16 + 32
+    subset masks per position. Joining the halves takes one OR.
     """
-    by_pos = [[0] * 512 for _ in range(length)]
+    by_pos = [[0] * 257 for _ in range(length)]
     fillings = []
+    # itertools.permutations visits the same index order for every
+    # combination. Append a whole block of bits per digit at a time.
+    masks = _PERM_MASKS.get(length) or _permutation_masks(length)
     for combo in COMBOS[key]:
-        for perm in permutations(_CANDS[combo]):
-            bit = 1 << len(fillings)
-            fillings.append(perm)
-            for i, d in enumerate(perm):
-                by_pos[i][d] |= bit
-    for col in by_pos:
-        for m in range(1, 512):
-            low = m & -m
-            col[m] = col[m ^ low] | col[low]
-    return by_pos, fillings, {0: None}
+        digits = _CANDS[combo]
+        offset = len(fillings)
+        fillings.extend(permutations(digits))
+        for col, pattern in zip(by_pos, masks):
+            for d, bits in zip(digits, pattern):
+                col[d] |= bits << offset
+    halves = [(_subset_unions(col, (1, 2, 4, 8)),
+               _subset_unions(col, (16, 32, 64, 128, 256)))
+              for col in by_pos]
+    return halves, by_pos, fillings, {0: None}
 
 
 CLUES = {b"#0,0": (0, 0)}
@@ -114,10 +138,10 @@ def short_run(domains, key, key_id, _rev9=_REV9):
     table = _TABLES[key_id]
     if table is None:
         table = _TABLES[key_id] = make_table(length, key)
-    by_pos, fillings, projections = table
-    live = by_pos[0][domains[0]]
-    for i in range(1, length):
-        live &= by_pos[i][domains[i]]
+    halves, by_pos, fillings, projections = table
+    live = -1
+    for (low, high), domain in zip(halves, domains):
+        live &= low[domain & 15] | high[domain >> 4]
     result = projections.get(live, False)
     if result is False:
         # The projection cache starts with 0 mapped to None.
