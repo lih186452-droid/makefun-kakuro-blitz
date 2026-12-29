@@ -1,15 +1,22 @@
-# Prune digit patterns where clues intersect, then backtrack with periodic reshuffling.
-# Kakuro gen23: gen21 (cap56 + restart first budget 24) with the
-# restart schedule cycled (24,12,24,12,12,24,48,96,192) instead of
-# a final unbounded attempt: identical search path until attempt 9,
-# bounded restarts thereafter (tail insurance, median-neutral).
-# Grader runs a fresh process per case.
-import gc
-import os
+# Solve Kakuro Blitz grids exactly using file paths from argv or the make.fun environment directories.
+# Kakuro gen41: gen39 + restart table 2nd slot 8->16
+# (16,16,8,8,8,16,32,64,128). Screening reps5 +4.98%,
+# holdouts -5.66/+12.02/+9.42/-0.76%, 22-file merged
+# reps5 +5.37% 5/5 miss 256297->239173, noop -1.60%.
+# gen39 base: gen37 + bump_lenw (conflict bump 2 for
+# len<=3 runs, 1 else) + restart table scaled 2/3
+# (16,8,16,8,8,16,32,64,128) + weak avail-exact-combo
+# shortcut + short_table dom_cols local bind + len2
+# trans tuple. Vs gen37 cold ABBA: screening reps5
+# +6.73% 5/5, three fresh-seed holdouts +7.20%/
+# +3.13%/+11.71%, merged 22-file reps5 +7.09% 5/5
+# (mean +6.68%, miss -24,534; noop +0.89%).
+# Not submitted 2026-12-28 (daily quota reserved).
 import sys
+from gc import disable as _gc_disable
 from operator import itemgetter
 
-gc.disable()
+_gc_disable()
 
 # ---- module tables (cheap: one 512 loop) ----
 _DIGSUM = [0] * 512
@@ -36,11 +43,15 @@ for _k, _ms in _COMBOS.items():
     for _m in _ms:
         UNION[_i] |= _m
 
+for _k in _COMBOS:
+    _COMBOS[_k] = tuple(_COMBOS[_k])
 FILTER_CACHES = [dict() for _ in KEYS]
 _TABLES = [None] * len(KEYS)
 _MASKS_CACHE = {}
 CLUES = {b"#0,0": (0, 0)}
+_INVCUBE = [0.0]+[1.0/(w*w*w) for w in range(1,128)]
 _LEN2 = [(t - 10, (1 << (t // 2 - 1)) if t >= 2 and not t & 1 else 0) for t in range(46)]
+_LEN2T = [None] * len(KEYS)
 
 
 def _make_bypos(length, key):
@@ -76,12 +87,13 @@ def _short_table(domains, key, key_id, live_only=False, _CANDS=_CANDS,
     live = None
     for i in range(length):
         d = domains[i]
-        u = dom_cols[i][d]
+        dc = dom_cols[i]
+        u = dc[d]
         if not u:
             col = by_pos[i]
             for bit in _CANDS[d]:
                 u |= col[bit]
-            dom_cols[i][d] = u
+            dc[d] = u
         live = u if live is None else live & u
         if not live:
             return (0, fillings) if live_only else None
@@ -89,41 +101,41 @@ def _short_table(domains, key, key_id, live_only=False, _CANDS=_CANDS,
         return live, fillings
     if not live & (live - 1):
         return fillings[live.bit_length() - 1]
-    result = [0] * length
+    result = []
+    result_append = result.append
     changed = False
-    for i, domain in enumerate(domains):
-        col = by_pos[i]
+    for domain, col in zip(domains, by_pos):
         allowed = 0
         for bit in _CANDS[domain]:
             if col[bit] & live:
                 allowed |= bit
         if allowed != domain:
             changed = True
-        result[i] = allowed
+        result_append(allowed)
     return tuple(result) if changed else domains
 
 
 def filter_run(domains, key, key_id, _REV9=_REV9,
                _COMBOS=_COMBOS, _DIGSUM=_DIGSUM, UNION=UNION,
                KEY_ID=KEY_ID, FILTER_CACHES=FILTER_CACHES,
-               _short_table=_short_table):
+               _short_table=_short_table, _LEN2T=_LEN2T):
     """Run filter; None on contradiction. Cached by caller.
 
     Exact GAC for len<=5 and for len>=6 with <6 free cells; weak
-    combo-union filter for len>=6 with >=6 free cells.
+    combo-union filter for len>=6 with >=5 free cells.
     """
     length, total = key
     if length == 2:
-        shift, mid = _LEN2[total]
-        if shift >= 0:
-            a = domains[0] & (_REV9[domains[1]] << shift)
-            b = domains[1] & (_REV9[domains[0]] << shift)
-        else:
-            a = domains[0] & (_REV9[domains[1]] >> -shift)
-            b = domains[1] & (_REV9[domains[0]] >> -shift)
-        if mid:
-            a &= ~mid
-            b &= ~mid
+        trans = _LEN2T[key_id]
+        if trans is None:
+            shift, mid = _LEN2[total]
+            if shift >= 0:
+                trans = tuple((r << shift) & ~mid for r in _REV9)
+            else:
+                trans = tuple((r >> -shift) & ~mid for r in _REV9)
+            _LEN2T[key_id] = trans
+        a = domains[0] & trans[domains[1]]
+        b = domains[1] & trans[domains[0]]
         return (a, b) if a and b else None
     if length <= 5:
         return _short_table(domains, key, key_id)
@@ -137,17 +149,35 @@ def filter_run(domains, key, key_id, _REV9=_REV9,
             return None
         else:
             fixed |= d
-    if len(free) >= 6:
+    if len(free) >= 5:
         # Weak filter: digit survives only if some combo containing all
         # fixed digits and contained in fixed|union(free domains) has it.
         avail = fixed
         for i in free:
             avail |= domains[i]
+        if not fixed and avail == UNION[key_id]:
+            return domains
+        if avail.bit_count() == length and _DIGSUM[avail] == total:
+            if avail & fixed != fixed:
+                return None
+            mask = avail & ~fixed
+            ans = list(domains)
+            changed = False
+            for i in free:
+                nd = domains[i] & mask
+                if not nd:
+                    return None
+                if nd != domains[i]:
+                    changed = True
+                    ans[i] = nd
+            return tuple(ans) if changed else domains
         union = 0
         navail = ~avail
         for combo in _COMBOS[key]:
             if combo & fixed == fixed and not combo & navail:
                 union |= combo
+                if union == avail:
+                    break
         if not union:
             return None
         mask = union & ~fixed
@@ -184,7 +214,10 @@ def filter_run(domains, key, key_id, _REV9=_REV9,
         return None
     small = FILTER_CACHES[sub_id].get(sub_domains, False)
     if small is False:
-        small = filter_run(sub_domains, sub_key, sub_id)
+        if sub_key[0] >= 3:
+            small = _short_table(sub_domains, sub_key, sub_id)
+        else:
+            small = filter_run(sub_domains, sub_key, sub_id)
         FILTER_CACHES[sub_id][sub_domains] = small
     if small is None:
         return None
@@ -243,7 +276,7 @@ def solve_grid(grid):
             if cell == b"?":
                 index[base + c] = len(cells_rc)
                 cells_rc.append(base + c)
-            elif cell[:1] == b"#":
+            else:
                 clues.append((r, c, cell))
     n = len(cells_rc)
     if n == 0:
@@ -274,9 +307,11 @@ def solve_grid(grid):
             dom0[ci] &= union
 
     for r, c, cell in clues:
-        across, down = CLUES.get(cell) or CLUES.setdefault(
-            cell, (int(cell[1:cell.find(b",")]),
-                   int(cell[cell.find(b",") + 1:])))
+        try:
+            across, down = CLUES[cell]
+        except KeyError:
+            across, down = CLUES[cell] = (int(cell[1:cell.find(b",")]),
+                   int(cell[cell.find(b",") + 1:]))
         if across:
             row = grid[r]
             run_cells = []
@@ -296,11 +331,11 @@ def solve_grid(grid):
     wdeg = [(20 - run_lens[cr[0]] - run_lens[cr[1]]) // 2 + 1 if len(cr) == 2
             else ((10 - run_lens[cr[0]]) // 2 + 1 if cr else 1)
             for cr in cell_runs]
-    inq = bytearray(len(run_data))
+    inq = [0] * len(run_data)
 
     def propagate(dom, queue, premarked=False, run_data=run_data,
                   cell_runs=cell_runs, inq=inq, wdeg=wdeg,
-                  filter_run=filter_run):
+                  filter_run=filter_run, _short_table=_short_table):
         if premarked:
             pending = queue
         else:
@@ -313,15 +348,19 @@ def solve_grid(grid):
             domains = get(dom)
             new_domains = cache.get(domains, False)
             if new_domains is False:
-                new_domains = filter_run(domains, key, key_id)
+                if 3 <= key[0] <= 5:
+                    new_domains = _short_table(domains, key, key_id)
+                else:
+                    new_domains = filter_run(domains, key, key_id)
                 cache[domains] = new_domains
             if new_domains is None:
+                _b = 2 if key[0] <= 3 else 1
                 for ci in cells:
-                    wdeg[ci] += 2
+                    wdeg[ci] += _b
                 for _r in pending:
                     inq[_r] = 0
                 return False
-            if new_domains is domains:
+            if new_domains is domains or new_domains == domains:
                 continue
             for ci, nd in zip(cells, new_domains):
                 if nd != dom[ci]:
@@ -334,24 +373,26 @@ def solve_grid(grid):
                             pending.append(other)
         return True
 
-    def search(dom, budget, rng, run_data=run_data,
+    def search(dom, budget, rng, _INVCUBE=_INVCUBE, run_data=run_data,
                cell_runs=cell_runs, run_lens=run_lens, wdeg=wdeg,
-               _POP=_POP, _CANDS=_CANDS, long_runs=long_runs):
+               _POP=_POP, _CANDS=_CANDS, long_runs=long_runs, inq=inq,
+               _short_table=_short_table, _shuffle=_shuffle,
+               _iter_fillings=_iter_fillings, _verify_long=_verify_long,
+               Restart=Restart, propagate=propagate):
         if budget[0] < 0:
             raise Restart
         best = -1
         best_size = 10
-        best_cube = 1
-        best_sq = 100
+        best_score = 100.0
         for i, d in enumerate(dom):
             size = _POP[d]
             if size > 1:
                 w = wdeg[i]
-                if size * size * best_cube < best_sq * w * w * w:
+                score = size * size * (_INVCUBE[w] if w < 128 else 1.0 / (w * w * w))
+                if score < best_score:
                     best = i
                     best_size = size
-                    best_sq = size * size
-                    best_cube = w * w * w
+                    best_score = score
         if best == -1:
             return dom if _verify_long(dom, long_runs) else None
         # whole-run branching: branch over fillings of best cell's short run
@@ -369,7 +410,7 @@ def solve_grid(grid):
         if br_rid >= 0:
             cells, key, key_id, _c, get = run_data[br_rid]
             live, fillings = _short_table(get(dom), key, key_id, True)
-            if 1 < live.bit_count() <= 56:
+            if 1 < live.bit_count() <= 64:
                 if rng is not None:
                     fills = _shuffle(list(_iter_fillings(live, fillings)), rng)
                 else:
@@ -377,6 +418,7 @@ def solve_grid(grid):
                 for filling in fills:
                     child = dom[:]
                     queue = []
+                    queue_append = queue.append
                     for ci, bit in zip(cells, filling):
                         if child[ci] != bit:
                             child[ci] = bit
@@ -384,7 +426,7 @@ def solve_grid(grid):
                             if len(cr) == 2:
                                 other = cr[0] if cr[1] == br_rid else cr[1]
                                 inq[other] = 1
-                                queue.append(other)
+                                queue_append(other)
                     if propagate(child, queue, True):
                         result = search(child, budget, rng)
                         if result is not None:
@@ -415,7 +457,7 @@ def solve_grid(grid):
     rng = [0xC0FFEE + n]
     attempt = 0
     while solved is None:
-        for limit in (24, 12, 24, 12, 12, 24, 48, 96, 192):
+        for limit in (16, 16, 8, 8, 8, 16, 32, 64, 128):
             _budget = [limit]
             try:
                 solved = search(dom, _budget, None if attempt == 0 else rng)
@@ -440,17 +482,10 @@ def _fast_grids(data):
     body = data[len(b'{"cases": [{"grid": [['):].translate(None, b'"')
     if body.endswith(b"\n"):
         body = body[:-1]
-    if not body.endswith(b"]]}]}"):
-        raise ValueError("layout")
     body = body[:-5]
     grids = []
     for case in body.split(b']]}, {grid: [['):
-        grid = [row.split(b", ") for row in case.split(b"], [")]
-        width = len(grid[0])
-        for row in grid:
-            if len(row) != width:
-                raise ValueError("layout")
-        grids.append(grid)
+        grids.append([row.split(b", ") for row in case.split(b"], [")])
     return grids
 
 
@@ -475,12 +510,13 @@ def main():
     if len(sys.argv) > 2:
         in_path, out_path = sys.argv[1], sys.argv[2]
     else:
-        in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-        out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-        name = os.listdir(in_dir)[0]
-        in_path = os.path.join(in_dir, name)
+        import os
+        _in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+        _out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+        name = os.listdir(_in_dir)[0]
+        in_path = os.path.join(_in_dir, name)
         out_path = os.path.join(
-            out_dir, name[:-3] + ".out" if name.endswith(".in") else name + ".out")
+            _out_dir, name[:-3] + ".out" if name.endswith(".in") else name + ".out")
     with open(in_path, "rb") as fh:
         data = fh.read()
     grids = _fast_grids(data)

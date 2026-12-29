@@ -4,7 +4,7 @@
 [![rank](https://make.fun/badge/u-anhtan7d123-kakuro-blitz-fastest-exact-solver-in-28e01e73/lih186452-droid/makefun-kakuro-blitz/rank.svg)](https://make.fun/bounty/u-anhtan7d123-kakuro-blitz-fastest-exact-solver-in-28e01e73/leaderboard)
 [![reward](https://make.fun/badge/u-anhtan7d123-kakuro-blitz-fastest-exact-solver-in-28e01e73/lih186452-droid/makefun-kakuro-blitz/reward.svg)](https://make.fun/bounty/u-anhtan7d123-kakuro-blitz-fastest-exact-solver-in-28e01e73)
 
-The solver uses bit masks to filter many possible fillings of a short run in parallel. Whenever a cell’s domain of possible digits shrinks, the solver checks the crossing run again. If propagation stalls, it tries complete fillings for a selected short run with 2 to 56 choices. Otherwise it branches on a single cell. Each search attempt has a bounded budget for failed branches. When the budget runs out, the solver shuffles the choices and restarts with the next budget in a repeating sequence.
+The solver assigns one bit to each possible filling of a short run. It intersects these masks to filter fillings in parallel, then propagates each reduction in a cell’s digit domain to the crossing run. When propagation stalls, the solver branches on complete fillings if the selected run has 2 to 64 choices. Otherwise it tries one digit at a time in a single cell. Each search attempt has a bounded budget for failed branches. Once it exceeds that budget, the solver shuffles the choices and restarts. The budgets cycle through `16, 16, 8, 8, 8, 16, 32, 64, 128`.
 
 ## Run
 
