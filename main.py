@@ -1,4 +1,4 @@
-# Stack9 solves Kakuro Blitz exactly using argv paths or the directories named by MAKEFUN_INPUT_DIR and MAKEFUN_OUTPUT_DIR.
+# This exact Kakuro Blitz solver takes two file paths from argv or uses MAKEFUN_INPUT_DIR and MAKEFUN_OUTPUT_DIR.
 """Kakuro Blitz exact solver.
 
 Every run projects its valid fillings back onto the cells. Two cells
@@ -143,9 +143,10 @@ def short_run(domains, key, key_id, _rev9=_REV9):
     live = -1
     for (low, high), domain in zip(halves, domains):
         live &= low[domain & 15] | high[domain >> 4]
-    result = projections.get(live, False)
+    result = False
     if result is False:
-        # The projection cache starts with 0 mapped to None.
+        if not live:
+            return None
         if not live & (live - 1):
             result = fillings[live.bit_length() - 1]
         else:
@@ -158,7 +159,6 @@ def short_run(domains, key, key_id, _rev9=_REV9):
                         allowed |= bit
                 result[i] = allowed
             result = tuple(result)
-        projections[live] = result
     return result
 
 
@@ -166,14 +166,21 @@ def filter_run(get_domains, key, key_id, dom, _caches=FILTER_CACHES,
                _trans=_TRANS, _combo_bits=_COMBO_BY_ID):
     """Return all supported domains for the run, or None on contradiction."""
     domains = get_domains(dom)
-    cache = _caches[key_id]
-    cached = cache.get(domains, False)
+    if 3 <= key[0] <= 5:
+        result = short_run(domains, key, key_id)
+        return False if result == domains else result
+    if key[0] >= 6:
+        cache = None
+        cached = False
+    else:
+        cache = _caches[key_id]
+        cached = cache.get(domains, False)
     if cached is not False:
-        return cached
+        return False if cached == domains else cached
     if key[0] <= 5:
         result = short_run(domains, key, key_id)
-        cache[domains] = result
-        return result
+        if cache is not None: cache[domains] = result
+        return False if result == domains else result
 
     # Every solution contains the fixed digits exactly once. Remove
     # their sum from the clue and forbid these digits in the free cells.
@@ -183,7 +190,7 @@ def filter_run(get_domains, key, key_id, dom, _caches=FILTER_CACHES,
         if d & (d - 1):
             free.append(i)
         elif not d or fixed & d:
-            cache[domains] = None
+            if cache is not None: cache[domains] = None
             return None
         else:
             fixed |= d
@@ -212,8 +219,8 @@ def filter_run(get_domains, key, key_id, dom, _caches=FILTER_CACHES,
                     for i, d in zip(free, small):
                         answer[i] = d
                     result = tuple(answer)
-        cache[domains] = result
-        return result
+        if cache is not None: cache[domains] = result
+        return False if result == domains else result
 
     # In forward[i], bit m represents a prefix using digit set m.
     # Shifting by one digit's mask adds it after excluding duplicates.
@@ -229,7 +236,7 @@ def filter_run(get_domains, key, key_id, dom, _caches=FILTER_CACHES,
             nxt |= (reachable & not_pat) << shift
         reachable = nxt
         if not reachable:
-            cache[domains] = None
+            if cache is not None: cache[domains] = None
             return None
         forward.append(reachable)
     result = [0] * length
@@ -247,13 +254,13 @@ def filter_run(get_domains, key, key_id, dom, _caches=FILTER_CACHES,
                 allowed |= shift
                 prev |= pred
         if not allowed:
-            cache[domains] = None
+            if cache is not None: cache[domains] = None
             return None
         result[i] = allowed
         backward = prev
     result = tuple(result)
-    cache[domains] = result
-    return result
+    if cache is not None: cache[domains] = result
+    return False if result == domains else result
 
 
 class Restart(Exception):
@@ -343,6 +350,8 @@ def solve_grid(grid):
             new_domains = _filter(getters[rid], key, key_id, dom)
             if new_domains is None:
                 return False
+            if new_domains is False:
+                continue
             for _j in range(len(cells)):
                 ci = cells[_j]
                 nd = new_domains[_j]
@@ -539,3 +548,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

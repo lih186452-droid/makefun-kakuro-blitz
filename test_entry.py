@@ -1,27 +1,27 @@
 import json
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 
-def run_solver(case):
-    with TemporaryDirectory() as directory:
-        source = Path(directory) / "case.in"
-        target = source.with_suffix(".out")
-        source.write_text(json.dumps(case), encoding="utf-8")
-        solver = Path(__file__).with_name("main.py")
-        subprocess.run([sys.executable, solver, source, target], check=True)
-        return json.loads(target.read_text(encoding="utf-8"))
+def solve_case(payload):
+    solver = Path(__file__).with_name("main.py")
+    with tempfile.TemporaryDirectory() as folder:
+        puzzle = Path(folder) / "puzzle.in"
+        answer = puzzle.with_suffix(".out")
+        puzzle.write_text(json.dumps(payload), encoding="utf-8")
+        subprocess.run([sys.executable, solver, puzzle, answer], check=True)
+        return json.loads(answer.read_text(encoding="utf-8"))
 
 
-def test_two_cells():
-    result = run_solver({"cases": [{"grid": [["#3,0", "?", "?"]]}]})
-    clue, first, second = result["solutions"][0][0]
+def test_across_sum_three():
+    output = solve_case({"cases": [{"grid": [["#3,0", "?", "?"]]}]})
+    clue, left, right = output["solutions"][0][0]
     assert clue is None
-    assert {first, second} == {1, 2}
+    assert {left, right} == {1, 2}
 
 
 if __name__ == "__main__":
-    test_two_cells()
+    test_across_sum_three()
     print("OK")
